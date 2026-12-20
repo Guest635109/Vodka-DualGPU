@@ -1,0 +1,515 @@
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index c9c89f0..8c504f2 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -16,6 +16,7 @@ fn main() {
+         .include("d3d12ma")
+         .file("d3d12ma/D3D12MemAlloc.cpp")
+         .file("d3d12ma/shim.cpp")
++        .file("d3d12ma/dual.cpp")
+         .warnings(false);
+     // The shim catches what its counts throw (`d3d12ma/shim.cpp`); without
+     // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock
+@@ -25,6 +26,8 @@ fn main() {
+         build.flag("/EHsc");
+     }
+     build.compile("larp_d3d12ma");
++    println!("cargo:rustc-link-lib=d3d12");
++    println!("cargo:rustc-link-lib=dxgi");
+     // Keep MSVC's SEH in plain C, separate from the C++ shim's /EHsc.
+     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+diff --git a/crates/larp-gpu/d3d12ma/dual.cpp b/crates/larp-gpu/d3d12ma/dual.cpp
+new file mode 100644
+index 0000000..e944cf2
+--- /dev/null
++++ b/crates/larp-gpu/d3d12ma/dual.cpp
+@@ -0,0 +1,167 @@
++// Experimental, synchronous FSR-FG transport. No patching of drivers or game files.
++#define NOMINMAX
++#include <windows.h>
++#include <d3d12.h>
++#include <dxgi1_4.h>
++#include <wrl/client.h>
++#include <new>
++#include <cwchar>
++using Microsoft::WRL::ComPtr;
++namespace {
++using R = ID3D12Resource;
++using D = ID3D12Device;
++using Q = ID3D12CommandQueue;
++using L = ID3D12GraphicsCommandList;
++using S = D3D12_RESOURCE_STATES;
++constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
++constexpr auto src = D3D12_RESOURCE_STATE_COPY_SOURCE;
++constexpr auto dst = D3D12_RESOURCE_STATE_COPY_DEST;
++constexpr auto readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++constexpr S rest = S(int(src) | int(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
++void check(HRESULT hr) { if(FAILED(hr)) throw hr; }
++void barrier(L* l, R* r, S a, S b) {
++    D3D12_RESOURCE_BARRIER t{};
++    t.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    t.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,a,b};
++    l->ResourceBarrier(1,&t);
++}
++struct Lane {
++    ComPtr<D> device;
++    ComPtr<Q> queue;
++    ComPtr<L> list;
++    ComPtr<ID3D12CommandAllocator> pool;
++    ComPtr<ID3D12Fence> fence;
++    UINT64 tick=0;
++    void init(D* d,Q* q) {
++        device=d;
++        if(q) queue=q;
++        else {
++            D3D12_COMMAND_QUEUE_DESC desc{};
++            check(d->CreateCommandQueue(&desc,IID_PPV_ARGS(&queue)));
++        }
++        check(d->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
++        check(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&pool)));
++        check(d->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,pool.Get(),nullptr,IID_PPV_ARGS(&list)));
++        check(list->Close());
++    }
++    L* start() {
++        check(pool->Reset()); check(list->Reset(pool.Get(),nullptr)); return list.Get();
++    }
++    void submit() {
++        check(list->Close());
++        ID3D12CommandList* work[]={list.Get()};
++        queue->ExecuteCommandLists(1,work);
++        // Do not recycle resources while GPU work is outstanding.
++        if(FAILED(queue->Signal(fence.Get(),++tick)) ||
++           FAILED(fence->SetEventOnCompletion(tick,nullptr))) {
++            if(SUCCEEDED(device->GetDeviceRemovedReason())) RaiseFailFastException(nullptr,nullptr,0);
++            throw DXGI_ERROR_DEVICE_REMOVED;
++        }
++        check(device->GetDeviceRemovedReason());
++    }
++};
++struct Slot {
++    ComPtr<R> local,wire[2];
++    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
++    void prepare(D* a,D* b,R* original,bool output) {
++        auto d=original->GetDesc();
++        if(d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize!=1 ||
++           d.MipLevels!=1 || d.SampleDesc.Count!=1 || d.Width>8192 || d.Height>8192)
++            throw E_INVALIDARG;
++        if(local) {
++            auto old=local->GetDesc();
++            if(old.Width==d.Width && old.Height==d.Height && old.Format==d.Format) return;
++            local.Reset(); wire[0].Reset(); wire[1].Reset();
++        }
++        UINT64 bytes=0;
++        a->GetCopyableFootprints(&d,0,1,0,&layout,nullptr,nullptr,&bytes);
++        if(!bytes || bytes>512ull*1024*1024) throw E_INVALIDARG;
++        D3D12_HEAP_PROPERTIES heap{};
++        heap.Type=D3D12_HEAP_TYPE_DEFAULT;
++        heap.CreationNodeMask=heap.VisibleNodeMask=1;
++        d.Alignment=0; d.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
++        d.Flags=output?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:D3D12_RESOURCE_FLAG_NONE;
++        check(b->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&d,output?uav:readState,nullptr,IID_PPV_ARGS(&local)));
++        D3D12_RESOURCE_DESC buf{};
++        buf.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
++        buf.Width=bytes; buf.Height=buf.DepthOrArraySize=buf.MipLevels=buf.SampleDesc.Count=1;
++        buf.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        buf.Flags=D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
++        auto flags=D3D12_HEAP_FLAGS(int(D3D12_HEAP_FLAG_SHARED)|int(D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER));
++        check(a->CreateCommittedResource(&heap,flags,&buf,common,nullptr,IID_PPV_ARGS(&wire[0])));
++        HANDLE h=nullptr;
++        check(a->CreateSharedHandle(wire[0].Get(),nullptr,GENERIC_ALL,nullptr,&h));
++        auto result=b->OpenSharedHandle(h,IID_PPV_ARGS(&wire[1]));
++        CloseHandle(h); check(result);
++    }
++    void copy(L* l,int side,R* tex,S state,bool send) {
++        R* buffer=wire[side].Get();
++        D3D12_TEXTURE_COPY_LOCATION t{},w{};
++        t.pResource=tex; t.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        w.pResource=buffer; w.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        w.PlacedFootprint=layout;
++        barrier(l,tex,state,send?src:dst);
++        barrier(l,buffer,common,send?dst:src);
++        l->CopyTextureRegion(send?&w:&t,0,0,0,send?&t:&w,nullptr);
++        barrier(l,buffer,send?dst:src,common);
++        barrier(l,tex,send?src:dst,state);
++    }
++};
++struct Bridge {
++    Lane render,fg;
++    Slot slot[4];
++    bool failed=false;
++    void init(D* a,Q* q) {
++        ComPtr<IDXGIFactory4> factory;
++        check(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)));
++        auto id=a->GetAdapterLuid();
++        for(UINT i=0;;++i) {
++            ComPtr<IDXGIAdapter1> adapter;
++            check(factory->EnumAdapters1(i,&adapter));
++            DXGI_ADAPTER_DESC1 desc{};
++            check(adapter->GetDesc1(&desc));
++            if(desc.AdapterLuid.LowPart==id.LowPart && desc.AdapterLuid.HighPart==id.HighPart) continue;
++            if(desc.VendorId!=0x10de || !std::wcsstr(desc.Description,L"GTX 1650")) continue;
++            ComPtr<D> second;
++            check(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&second)));
++            render.init(a,q); fg.init(second.Get(),nullptr); return;
++        }
++    }
++};
++}
++extern "C" void* vodka_dual_new(D* a,Q* q,D** out) noexcept {
++    auto b=new(std::nothrow) Bridge();
++    if(!b) return nullptr;
++    try { b->init(a,q); *out=b->fg.device.Get(); return b; }
++    catch(...) { delete b; return nullptr; }
++}
++extern "C" void vodka_dual_free(void* ptr) noexcept { delete static_cast<Bridge*>(ptr); }
++extern "C" HRESULT vodka_dual_begin(void* ptr,R** in,R** out,L** list) noexcept {
++    auto& b=*static_cast<Bridge*>(ptr);
++    if(b.failed) return E_FAIL;
++    b.failed=true;
++    try {
++        for(int i=0;i<4;++i) {
++            b.slot[i].prepare(b.render.device.Get(),b.fg.device.Get(),in[i],i==3);
++            out[i]=b.slot[i].local.Get();
++        }
++        auto a=b.render.start();
++        for(int i=0;i<3;++i) b.slot[i].copy(a,0,in[i],i==2?rest:readState,true);
++        b.render.submit();
++        *list=b.fg.start();
++        for(int i=0;i<3;++i) b.slot[i].copy(*list,1,out[i],readState,false);
++        return S_OK;
++    } catch(HRESULT hr) {return hr;} catch(...) {return E_FAIL;}
++}
++extern "C" HRESULT vodka_dual_end(void* ptr,R* output) noexcept {
++    auto& b=*static_cast<Bridge*>(ptr);
++    try {
++        b.slot[3].copy(b.fg.list.Get(),1,b.slot[3].local.Get(),uav,true);
++        b.fg.submit();
++        b.slot[3].copy(b.render.start(),0,output,rest,false);
++        b.render.submit();
++        b.failed=false;
++        return S_OK;
++    } catch(HRESULT hr) {return hr;} catch(...) {return E_FAIL;}
++}
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index d540425..3b08d49 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2093,6 +2093,27 @@ pub(crate) fn present(
+     let mut failure: Option<String> = None;
+     let swap_chain = p.swap_chain.as_raw();
+     let frame_ms = step.as_secs_f32() * 1000.0;
++    let [right, up, forward, position] = view.axes();
++    let frame = crate::fsrfg::Frame {
++        swap_chain,
++        depth: &inputs.copies.depth,
++        vectors: &inputs.copies.vectors,
++        picture: &pictures.kept,
++        output: &pictures.generated[0],
++        size,
++        format,
++        render: inputs.render,
++        jitter: inputs.jitter,
++        vectors_scale: inputs.vectors_scale,
++        planes: inputs.planes,
++        fov: inputs.fov,
++        frame_ms,
++        reset,
++        position,
++        up,
++        right,
++        forward,
++    };
+     let ran = p.run(host, |list| {
+         if feature.is_none() {
+             made = Some(make_feature(wanted).map(Arc::new));
+@@ -2123,34 +2144,13 @@ pub(crate) fn present(
+                 D3D12_RESOURCE_STATE_COPY_DEST,
+                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+             )]);
+-            if let Some(feature) = &feature {
++            if let Some(feature) = feature.as_ref().filter(|f| !f.context.remote()) {
+                 let to_write: Vec<_> = pictures
+                     .generated
+                     .iter()
+                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                     .collect();
+                 list.ResourceBarrier(&to_write);
+-                let [right, up, forward, position] = view.axes();
+-                let frame = crate::fsrfg::Frame {
+-                    swap_chain,
+-                    depth: &inputs.copies.depth,
+-                    vectors: &inputs.copies.vectors,
+-                    picture: &pictures.kept,
+-                    output: &pictures.generated[0],
+-                    size,
+-                    format,
+-                    render: inputs.render,
+-                    jitter: inputs.jitter,
+-                    vectors_scale: inputs.vectors_scale,
+-                    planes: inputs.planes,
+-                    fov: inputs.fov,
+-                    frame_ms,
+-                    reset,
+-                    position,
+-                    up,
+-                    right,
+-                    forward,
+-                };
+                 failure = feature.context.generate(list, &frame).err();
+                 let to_show: Vec<_> = pictures
+                     .generated
+@@ -2183,6 +2183,10 @@ pub(crate) fn present(
+         give_up(generator, format_args!("a list of ours did not run"));
+         return aside(p, failed);
+     }
++    // The kept picture has now been submitted on the host graphics queue.
++    if let Some(remote) = feature.as_ref().filter(|f| f.context.remote()) {
++        failure = remote.context.offload(&frame).err();
++    }
+     if feature.is_none() || failure.is_some() {
+         failed.fetch_add(1, Relaxed);
+         if let Some(why) = failure {
+diff --git a/crates/larp-gpu/src/dual.rs b/crates/larp-gpu/src/dual.rs
+new file mode 100644
+index 0000000..4e1d273
+--- /dev/null
++++ b/crates/larp-gpu/src/dual.rs
+@@ -0,0 +1,72 @@
++//! Experimental synchronous FSR 2x transfer, serialized by Presenting.
++use super::{Context, Frame, ID3D12GraphicsCommandList, ID3D12Resource, Interface, c_void};
++type Raw = *mut c_void;
++unsafe extern "C" {
++    fn vodka_dual_new(device: Raw, queue: Raw, second: *mut Raw) -> Raw;
++    fn vodka_dual_free(ptr: Raw);
++    fn vodka_dual_begin(ptr: Raw, inputs: *mut Raw, outputs: *mut Raw, list: *mut Raw) -> i32;
++    fn vodka_dual_end(ptr: Raw, output: Raw) -> i32;
++}
++pub(super) struct Bridge(Raw);
++impl Drop for Bridge {
++    fn drop(&mut self) {
++        // SAFETY: the unique owner, after FidelityFX context destruction.
++        unsafe { vodka_dual_free(self.0) }
++    }
++}
++impl Bridge {
++    pub(super) fn open(device: &mut Raw) -> Result<Option<Self>, String> {
++        if std::env::var("VODKA_FG_GPU").as_deref() != Ok("1650") {
++            return Ok(None);
++        }
++        let host = crate::host::host().ok_or("no host")?;
++        let mut second = std::ptr::null_mut();
++        // SAFETY: the bridge retains the devices and queues by COM reference.
++        let ptr = unsafe { vodka_dual_new(*device, host.fg_queue().as_raw(), &mut second) };
++        if ptr.is_null() {
++            return Err(
++                "Dual FG: unable to initialize separate GTX 1650. Check render adapter.".into(),
++            );
++        }
++        *device = second;
++        tracing::info!("Dual FG: selected GTX 1650 for experimental FSR interpolation");
++        Ok(Some(Self(ptr)))
++    }
++    pub(super) fn run(&self, context: &Context, f: &Frame<'_>) -> Result<(), String> {
++        let mut inputs = [f.depth, f.vectors, f.picture, f.output].map(|r| r.as_raw());
++        let mut textures = [std::ptr::null_mut(); 4];
++        let mut cmd = std::ptr::null_mut();
++        // SAFETY: Presenting holds the lock, resources and bridge through all three
++        // synchronous submissions. Secondary pointers are borrowed until end.
++        unsafe {
++            let hr = vodka_dual_begin(self.0, inputs.as_mut_ptr(), textures.as_mut_ptr(), &mut cmd);
++            if hr < 0 {
++                return Err(format!("Dual FG transfer in {hr:#x}"));
++            }
++            let list =
++                ID3D12GraphicsCommandList::from_raw_borrowed(&cmd).ok_or("no secondary list")?;
++            let [Some(depth), Some(vectors), Some(picture), Some(output)] = textures
++                .each_ref()
++                .map(|p| ID3D12Resource::from_raw_borrowed(p))
++            else {
++                return Err("incomplete secondary resources".into());
++            };
++            let local = Frame {
++                depth,
++                vectors,
++                picture,
++                output,
++                swap_chain: std::ptr::null_mut(),
++                ..*f
++            };
++            context.generate(list, &local)?;
++            let hr = vodka_dual_end(self.0, f.output.as_raw());
++            if hr < 0 {
++                return Err(format!("Dual FG transfer out {hr:#x}"));
++            }
++        }
++        static FIRST: std::sync::Once = std::sync::Once::new();
++        FIRST.call_once(|| tracing::info!("Dual FG: first GTX 1650 FSR round trip completed"));
++        Ok(())
++    }
++}
+diff --git a/crates/larp-gpu/src/fsrfg.rs b/crates/larp-gpu/src/fsrfg.rs
+index e281835..413921f 100644
+--- a/crates/larp-gpu/src/fsrfg.rs
++++ b/crates/larp-gpu/src/fsrfg.rs
+@@ -26,6 +26,8 @@
+ //! safety"): it is made, used and destroyed under [`crate::dlssfg`]'s lock
+ //! of its presenting side.
+ 
++#[path = "dual.rs"]
++mod dual;
+ use std::ffi::c_void;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ 
+@@ -256,6 +258,7 @@ fn dims(texture: &ID3D12Resource) -> [u32; 2] {
+ 
+ /// A frame generation context of the runtime's.
+ pub(crate) struct Context {
++    bridge: Option<dual::Bridge>,
+     handle: ffx::Context,
+     /// The pictures' size and the largest inputs it was made for.
+     size: [u32; 2],
+@@ -320,6 +323,11 @@ pub(crate) struct Frame<'a> {
+ }
+ 
+ impl Context {
++    pub(crate) fn remote(&self) -> bool { self.bridge.is_some() }
++    pub(crate) fn offload(&self, frame: &Frame<'_>) -> Result<(), String> {
++        self.bridge.as_ref().ok_or("no secondary bridge")?.run(self, frame)
++    }
++
+     /// A context for pictures of `size` and `format`, from inputs of
+     /// `render` at most, with creation `flags` ([`flags`]).
+     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
+@@ -331,6 +339,7 @@ impl Context {
+             return Err(format!("the context is not asked for: {why}"));
+         }
+         let mut backend = ffx::backend().ok_or("no host device")?;
++        let bridge = dual::Bridge::open(&mut backend.device)?;
+         let mut version =
+             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+         let mut desc = CreateDesc {
+@@ -352,7 +361,7 @@ impl Context {
+         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
+         // SAFETY: a context the runtime made; it writes the usage.
+         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+-        Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
++        Ok(Context { bridge, handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+     }
+ 
+     /// Records the generation of the frame before `f`'s picture on `list`;
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 9b57c63..47e5b8b 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -23148,3 +23148,7 @@ mod removal_report_tests {
+         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+     }
+ }
++
++impl Host {
++    pub(crate) fn fg_queue(&self) -> &ID3D12CommandQueue { &self.queues[crate::queues::GRAPHICS] }
++}
+diff --git a/launcher/src-tauri/src/config.rs b/launcher/src-tauri/src/config.rs
+index 3fd3e40..1c5028d 100644
+--- a/launcher/src-tauri/src/config.rs
++++ b/launcher/src-tauri/src/config.rs
+@@ -116,6 +116,8 @@ pub struct LaunchOptions {
+     pub ds_lightbar: String,
+     pub ds_haptics: bool,
+     pub dstorage_cache_gb: Option<u64>,
++    #[serde(default)]
++    pub dual_fg1650: bool,
+     pub use_mfg_unlocker: bool,
+     pub mfg_unlocker: PathBuf,
+ }
+@@ -194,6 +196,7 @@ impl Default for LaunchOptions {
+             ds_lightbar: "dynamic".into(),
+             ds_haptics: true,
+             dstorage_cache_gb: None,
++            dual_fg1650: false,
+             use_mfg_unlocker: true,
+             mfg_unlocker: PathBuf::new(),
+         }
+diff --git a/launcher/src-tauri/src/process/environment.rs b/launcher/src-tauri/src/process/environment.rs
+index 742f520..bfe17b4 100644
+--- a/launcher/src-tauri/src/process/environment.rs
++++ b/launcher/src-tauri/src/process/environment.rs
+@@ -504,6 +504,11 @@ fn build_for_adapter(
+     if !launch.async_compute {
+         child.env("LARP_ASYNC_COMPUTE", "0");
+     }
++    if kind == Kind::Play && launch.dual_fg1650 {
++        child.env("VODKA_FG_GPU", "1650");
++    } else {
++        child.env_remove("VODKA_FG_GPU");
++    }
+     if launch.weather_fix {
+         child.env("LARP_WEATHER_FIX", "1");
+     }
+diff --git a/launcher/src/controls.ts b/launcher/src/controls.ts
+index 8ff35c3..ff10027 100644
+--- a/launcher/src/controls.ts
++++ b/launcher/src/controls.ts
+@@ -92,6 +92,12 @@ export const launchFields: LaunchFieldMeta[] = [
+       ['ps5-pro', 'PS5 Pro'],
+     ],
+   },
++  {
++    key: 'dualFg1650',
++    label: 'FSR 2x na GTX 1650 (experimental)',
++    description: 'Requer gerador FSR 2x e reinício do jogo. Desligado usa a GPU principal. As cópias entre placas podem aumentar a latência.',
++    control: 'toggle',
++  },
+   {
+     key: 'useMfgUnlocker',
+     label: 'Frame generation unlocker',
+@@ -529,6 +535,7 @@ export const upscalingTabFields: string[] = [
+   'upscaler_sharpening',
+   'frame_generation',
+   'frame_generator',
++  'dualFg1650',
+   'useMfgUnlocker',
+   'reflex',
+   'frame_warp',
+diff --git a/launcher/src/pages/settings/sections.ts b/launcher/src/pages/settings/sections.ts
+index e479c97..f00faaf 100644
+--- a/launcher/src/pages/settings/sections.ts
++++ b/launcher/src/pages/settings/sections.ts
+@@ -12,7 +12,7 @@ export const groups: Partial<Record<SettingsTab, Group[]>> = {
+   graphics: [
+     ['Preset', ['preset', 'console']],
+     ['Image quality', ['upscaler', 'upscaler_mode', 'upscaler_sharpener', 'upscaler_sharpening', 'ray_reconstruction']],
+-    ['Frame generation', ['frame_generation', 'frame_generator', 'useMfgUnlocker']],
++    ['Frame generation', ['frame_generation', 'frame_generator', 'dualFg1650', 'useMfgUnlocker']],
+     ['Input delay', ['reflex', 'frame_warp']],
+     ['Detail', ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']],
+     ['Effects', ['motion_blur', 'depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']],
+diff --git a/launcher/src/types.ts b/launcher/src/types.ts
+index 578dd30..60dfd94 100644
+--- a/launcher/src/types.ts
++++ b/launcher/src/types.ts
+@@ -70,6 +70,7 @@ export interface LaunchOptions {
+   dsLightbar: string
+   dsHaptics: boolean
+   dstorageCacheGb: number | null
++  dualFg1650: boolean
+   useMfgUnlocker: boolean
+   mfgUnlocker: string
+ }
+diff --git a/launcher/tests/settings-sections.test.mjs b/launcher/tests/settings-sections.test.mjs
+index fd0aaee..d4771b2 100644
+--- a/launcher/tests/settings-sections.test.mjs
++++ b/launcher/tests/settings-sections.test.mjs
+@@ -714,3 +714,10 @@ test('index.html avoids inline <style> tags and Tauri CSP explicitly allows styl
+   assert.match(html, /<link\s+rel="stylesheet"\s+href="\/boot-splash\.css"/)
+   assert.match(tauriConf.app.security.csp, /style-src-attr\s+'unsafe-inline'/)
+ })
++
++test('Dual FG is an explicit restart-only switch in the frame generation group', async () => {
++  const { groups } = await import('../src/pages/settings/sections.ts')
++  assert.equal(launchFields.find(f => f.key === 'dualFg1650')?.control, 'toggle')
++  assert.ok(groups.graphics.find(([name]) => name === 'Frame generation')[1].includes('dualFg1650'))
++  assert.match(launchFields.find(f => f.key === 'dualFg1650').description, /reinício/)
++})
