@@ -45,27 +45,49 @@ jobs:
           rustup show
           cargo --version
           if ($LASTEXITCODE) { throw 'Rust unavailable' }
-      - name: Build portable release
-        working-directory: source
-        run: |
-          ./scripts/build-release.ps1 -AllowDirty -SkipInstaller
-          if (!(Test-Path dist/vodka-win64.zip)) { throw 'Missing output' }
-      - name: Test launcher settings
+      - name: Build interface and run settings tests
         working-directory: source/launcher
-        run: node --test tests/graphics-presets.test.mjs tests/setting-save.test.mjs tests/settings-sections.test.mjs
-      - name: Check output
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE) { throw 'Dependencies failed' }
+          pnpm run build
+          if ($LASTEXITCODE) { throw 'UI failed' }
+          node --test tests/graphics-presets.test.mjs tests/setting-save.test.mjs tests/settings-sections.test.mjs
+      - name: Compile Windows runtime
         working-directory: source
         run: |
-          Expand-Archive dist/vodka-win64.zip -DestinationPath "$env:RUNNER_TEMP/verified"
-          foreach ($name in 'vodka.exe','vodka-launcher.exe') {
-            $exe = Get-ChildItem "$env:RUNNER_TEMP/verified" -Filter $name -Recurse -File
-            if (!$exe -or $exe.Length -lt 100000) { throw "Missing $name" }
-            Get-FileHash $exe.FullName
+          $env:VODKA_BUILD_ID = "da4549a76632-" + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+          "VODKA_BUILD_ID=$env:VODKA_BUILD_ID" >> $env:GITHUB_ENV
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $env:DXC = (Get-ChildItem "$kits\*\x64\dxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (!$env:DXC) { throw 'DXC missing' }
+          $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+          $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+          $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Runtime failed' }
+          ./target/x86_64-pc-windows-msvc/release/vodka.exe shader-key
+      - name: Compile Windows launcher
+        working-directory: source/launcher/src-tauri
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'source/target/launcher'
+          cargo build --release --locked
+      - name: Verify paired binaries for original 0.8.1 shaders
+        working-directory: source
+        run: |
+          if (!(Select-String -Quiet -SimpleMatch '07c01fdb1554eda6d3cd1116d094bc9f6fa619722bcd6c1bfff40d2850d57ebf' launcher/src-tauri/src/pcsetup.rs)) { throw 'Different shader pack' }
+          New-Item -ItemType Directory -Path pair
+          Copy-Item target/x86_64-pc-windows-msvc/release/vodka.exe pair/vodka.exe
+          Copy-Item target/launcher/release/larp-launcher.exe pair/vodka-launcher.exe
+          foreach ($file in Get-ChildItem pair/*.exe) {
+            $data = [IO.File]::ReadAllBytes($file.FullName)
+            if (![Text.Encoding]::ASCII.GetString($data).Contains($env:VODKA_BUILD_ID)) { throw 'Build ID mismatch' }
+            Get-FileHash $file.FullName
           }
-          Get-FileHash dist/vodka-win64.zip
+          Copy-Item LICENSE pair/LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: DualFG-Windows-x64
-          path: source/dist/vodka-win64.zip
+          path: source/pair/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
