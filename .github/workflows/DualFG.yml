@@ -1,0 +1,71 @@
+name: Vodka 0.8.1 Dual FG experimental
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/DualFG.yml']
+permissions:
+  contents: read
+concurrency:
+  group: dualfg-experimental
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Apply patch to pinned upstream
+        run: |
+          $patch = Join-Path $PWD 'DualFG.patch'
+          git -c core.autocrlf=false clone --depth 1 --branch v0.8.1 https://github.com/skuza-oss/vodka.git source
+          if ($LASTEXITCODE) { throw 'Upstream checkout failed' }
+          cd source
+          if ((git rev-parse HEAD) -ne 'da4549a766325faecbd58d7c0b830b1614d2b44b') { throw 'Unexpected revision' }
+          $normalized = [IO.File]::ReadAllText($patch).Replace("`r`n","`n")
+          [IO.File]::WriteAllText($patch, $normalized, [Text.UTF8Encoding]::new($false))
+          if ((Get-FileHash $patch).Hash -ne '9a2f881d747cee4b8a76209e37a0e2614ecad4056c2d3cab4795de6ccb2f896b') { throw 'Patch mismatch' }
+          git apply --check $patch
+          if ($LASTEXITCODE) { throw 'Patch incompatible' }
+          git apply $patch
+          if ($LASTEXITCODE) { throw 'Cannot apply patch' }
+          git diff --stat
+      - name: Prepare Windows tools
+        working-directory: source
+        run: |
+          npm install --global pnpm@11.21.0
+          if ($LASTEXITCODE) { throw 'pnpm unavailable' }
+          rustup show
+          cargo --version
+          if ($LASTEXITCODE) { throw 'Rust unavailable' }
+      - name: Build portable release
+        working-directory: source
+        run: |
+          ./scripts/build-release.ps1 -AllowDirty -SkipInstaller
+          if (!(Test-Path dist/vodka-win64.zip)) { throw 'Missing output' }
+      - name: Test launcher settings
+        working-directory: source/launcher
+        run: node --test tests/graphics-presets.test.mjs tests/setting-save.test.mjs tests/settings-sections.test.mjs
+      - name: Check output
+        working-directory: source
+        run: |
+          Expand-Archive dist/vodka-win64.zip -DestinationPath "$env:RUNNER_TEMP/verified"
+          foreach ($name in 'vodka.exe','vodka-launcher.exe') {
+            $exe = Get-ChildItem "$env:RUNNER_TEMP/verified" -Filter $name -Recurse -File
+            if (!$exe -or $exe.Length -lt 100000) { throw "Missing $name" }
+            Get-FileHash $exe.FullName
+          }
+          Get-FileHash dist/vodka-win64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualFG-Windows-x64
+          path: source/dist/vodka-win64.zip
+          if-no-files-found: error
+          retention-days: 3
